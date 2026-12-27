@@ -454,12 +454,24 @@ ALIAS_LOCALIDADES = {
     ("UCAYALI", "PUERTO ESPERANZA"): ("UCAYALI", "PURUS", None),
 }
 
-# ---- 1.9 Dengue (sala situacional del CDC-MINSA) --------------------------------------------------------
-# El tablero lee el Excel que arma tu scraper del CDC (CDC_Dengue_<fecha de corte>.xlsx, junto a app.py).
-# Para actualizarlo, sube a GitHub el Excel nuevo. Si hay varios, usa el de descarga más reciente (hoja «Leeme»).
+# ---- 1.9 Dengue (salas situacionales del CDC-MINSA) -----------------------------------------------------
+# El tablero lee el Excel que tu PC sube a GitHub cada día (junto a app.py):
+#   · dengue_diario_actual.xlsx (sala situacional de dengue, DIARIA): totales del Perú y de cada departamento,
+#     curva semanal nacional (2023 en adelante) y curva semanal de cada departamento del año.
+#   · CDC_Dengue_actual.xlsx (sala de metaxénicas, SEMANAL; ya no se actualiza desde el 27/12/2026): solo se usa
+#     para los años que la sala diaria no trae (casos 2021-2022 y defunciones 2023-2025, para comparar con el año
+#     anterior). No lo borres de GitHub. Sus provincias y distritos ya no se muestran (DENGUE_PROVINCIAS_DISTRITOS).
+# Si falta uno, el tablero funciona con el otro. Si hay varios de un mismo tipo, usa el de corte más reciente.
 PATRON_DENGUE = "cdc_dengue"
-FUENTE_DENGUE = ("Fuente: Centro Nacional de Epidemiología, Prevención y Control de Enfermedades del Ministerio de "
-                 "Salud – Sala situacional de enfermedades metaxénicas. Elaboración: DRF-VMH.")
+PATRONES_DENGUE_DIARIO = ("dengue_diario", "dengue_cdc_corte")
+DENGUE_PROVINCIAS_DISTRITOS = False   # True = mapas por provincia y distrito con el Excel semanal (si se vuelve a usar)
+DIAS_DIARIA_VIGENTE = 10   # si la sala diaria lleva más días sin corte nuevo y el Excel semanal es más reciente (p. ej.
+                           # el CDC volvió a la sala semanal), el tablero usa solo el semanal, con provincias y distritos
+CDC_MINSA = "Centro Nacional de Epidemiología, Prevención y Control de Enfermedades del Ministerio de Salud"
+FUENTE_DENGUE = f"Fuente: {CDC_MINSA} – Sala situacional de enfermedades metaxénicas. Elaboración: DRF-VMH."
+FUENTE_DENGUE_DIARIO = f"Fuente: {CDC_MINSA} – Sala situacional de dengue. Elaboración: DRF-VMH."
+FUENTE_DENGUE_AMBAS = (f"Fuente: {CDC_MINSA} – Sala situacional de dengue (diaria); provincias y distritos: Sala "
+                       "situacional de enfermedades metaxénicas (semanal). Elaboración: DRF-VMH.")
 COLORES_DENGUE = {"confirmado": "#B42318", "probable": "#F5A48B", "anterior": "#1F6FB2", "otros": "#C3CDD8",
                   "sin signos": "#F5A48B", "con signos": "#D9452B", "grave": "#6B0A0A",
                   "femenino": "#C2185B", "masculino": "#1F6FB2"}
@@ -510,7 +522,8 @@ UMBRAL_SINPAD_MES_GRAVES = 10        # SINPAD, Mes: roja con 10 emergencias o m�
 UMBRAL_LLUVIA_FUERTE = 1             # roja si al menos 1 distrito tiene lluvia fuerte o tormenta pronosticada
 #   Temperaturas: roja si hay heladas (mínima de HELADA °C o menos) o máximas de UMBRALES_CALOR[-1] °C a más
 UMBRAL_DENGUE_VECES = 1.5            # roja si los casos de la semana son 1,5 veces o más los del año anterior
-ALERTA_DIAS_SIN_DATOS = {"sinpad": 2, "dengue": 14}   # días sin datos nuevos para marcar la alerta en gris
+ALERTA_DIAS_SIN_DATOS = {"sinpad": 2, "dengue": 14,    # días sin datos nuevos para marcar la alerta en gris
+                         "dengue_diario": 5}            # (con la sala diaria del dengue: fines de semana y feriados)
 
 
 # =============================================================================
@@ -1902,15 +1915,34 @@ def etiqueta_ambito(amb, nacional):
 
 
 def cargar_dengue():
-    """Excel del scraper del CDC -> tablas listas para el tablero. Si no hay Excel o no se puede leer, None."""
+    """Los dos Excel del CDC (diario y semanal) -> tablas listas para el tablero. Si falta uno o no se puede leer,
+    se usa el otro; si faltan los dos, None."""
+    semanal = diario = None
     ruta = archivo_dengue()
-    if ruta is None:
-        return None
+    if ruta is not None:
+        try:
+            semanal = preparar_dengue(ruta)
+        except Exception as error:
+            print(f"Dengue: no se pudo leer {os.path.basename(ruta)} ({type(error).__name__}: {error})")
+    ruta_diaria = archivo_dengue_diario()
+    if ruta_diaria is not None:
+        try:
+            diario = leer_dengue_diario(ruta_diaria)
+        except Exception as error:
+            print(f"Dengue: no se pudo leer {os.path.basename(ruta_diaria)} ({type(error).__name__}: {error})")
+    if diario is None:
+        return semanal
+    if semanal is not None:   # respaldo: la sala diaria dejó de actualizarse y el reporte semanal es más reciente
+        hoy = ahora_lima().normalize()
+        if (hoy - diario["corte"]).days > DIAS_DIARIA_VIGENTE and fecha_datos(semanal) > diario["corte"]:
+            print(f"Dengue: la sala diaria no se actualiza desde el {diario['corte']:%d/%m/%Y}; se usa el reporte "
+                  "semanal", flush=True)
+            return semanal
     try:
-        return preparar_dengue(ruta)
+        return combinar_dengue(semanal, diario)
     except Exception as error:
-        print(f"Dengue: no se pudo leer {os.path.basename(ruta)} ({type(error).__name__}: {error})")
-        return None
+        print(f"Dengue: no se pudo usar la sala diaria ({type(error).__name__}: {error})")
+        return semanal
 
 
 def preparar_dengue(ruta):
@@ -2069,6 +2101,206 @@ def departamentos_dengue(ter, dis, nacional, deps_mapa, poblacion=None):
     return d
 
 
+# ---- Sala situacional DIARIA del dengue (dengue_diario_actual.xlsx, del scraper scraper_dengue_diario.py) ----
+COLUMNAS_SEMANAL_DENGUE = ["amb", "anio", "se", "inicio", "fin", "casos", "casos_conf", "casos_prob", "casos_sin",
+                           "casos_con", "casos_grave", "def", "def_conf", "def_prob", "def_sin", "def_con", "def_grave"]
+
+
+def _resumen_diario(libro):
+    """Hoja «Resumen» -> {dato (en minúsculas, sin tildes): valor}."""
+    r = pd.read_excel(libro, sheet_name="Resumen")
+    return {_minus(d): v for d, v in zip(r.iloc[:, 0], r.iloc[:, 1]) if not pd.isna(d)}
+
+
+def _dato_diario(resumen, *palabras):
+    return next((v for k, v in resumen.items() if all(p in k for p in palabras)), None)
+
+
+def corte_dengue_diario(ruta):
+    """Fecha de corte del Excel diario (hoja «Resumen»), o None."""
+    try:
+        with pd.ExcelFile(ruta) as libro:
+            corte = pd.to_datetime(_resumen_diario(libro).get("corte"), dayfirst=True, errors="coerce")
+        return None if pd.isna(corte) else corte
+    except Exception:
+        return None
+
+
+def archivo_dengue_diario():
+    """El Excel de la sala diaria (dengue_diario_actual.xlsx o dengue_CDC_corte_*.xlsx); si hay varios, el de corte
+    más reciente."""
+    nombres = [n for n in os.listdir(CARPETA) if n.lower().startswith(PATRONES_DENGUE_DIARIO)
+               and n.lower().endswith(".xlsx") and not n.startswith("~$")]
+    if not nombres:
+        return None
+    def orden(nombre):
+        ruta = os.path.join(CARPETA, nombre)
+        return (corte_dengue_diario(ruta) or pd.Timestamp(0), os.path.getmtime(ruta))
+    return os.path.join(CARPETA, max(nombres, key=orden))
+
+
+def leer_dengue_diario(ruta):
+    """Excel de la sala diaria -> curva semanal del Perú, curva semanal y totales de cada departamento, y fechas."""
+    libro = pd.ExcelFile(ruta)
+    res = _resumen_diario(libro)
+    corte = pd.to_datetime(res.get("corte"), dayfirst=True, errors="coerce")
+    if pd.isna(corte):
+        raise ValueError("la hoja «Resumen» no trae la fecha de corte")
+    hojas = libro.sheet_names
+    if "Chequeos" in hojas:   # cuadres que hace el scraper: si alguno falla, queda anotado en los logs
+        ch = pd.read_excel(libro, sheet_name="Chequeos")
+        malos = ch[~ch.iloc[:, -1].astype(str).map(_minus).str.startswith("si")] if not ch.empty else ch
+        for fila in malos.itertuples(index=False):
+            print(f"Dengue diario: no cuadra «{fila[0]}»", flush=True)
+    num = lambda d, c: pd.to_numeric(d[c], errors="coerce") if c in d.columns else pd.Series(np.nan, index=d.index)
+
+    sem = pd.read_excel(libro, sheet_name="Semanal_nacional")
+    s = pd.DataFrame({"anio": num(sem, "Año"), "se": num(sem, "Semana"),
+                      "inicio": pd.to_datetime(sem["Inicio"], errors="coerce") if "Inicio" in sem.columns else pd.NaT,
+                      "fin": pd.to_datetime(sem["Fin"], errors="coerce") if "Fin" in sem.columns else pd.NaT,
+                      "casos": num(sem, "Casos"), "casos_conf": num(sem, "Confirmados"),
+                      "casos_prob": num(sem, "Probables"), "def": num(sem, "Defunciones"),
+                      "nota": sem["Nota"].fillna("").astype(str) if "Nota" in sem.columns else ""})
+    s = s.dropna(subset=["anio", "se"])
+    s[["anio", "se"]] = s[["anio", "se"]].astype(int)
+    faltan = s["inicio"].isna()
+    s.loc[faltan, "inicio"] = [inicio_se(a, w) for a, w in zip(s.loc[faltan, "anio"], s.loc[faltan, "se"])]
+    s["fin"] = s["fin"].fillna(s["inicio"] + pd.Timedelta(days=6))
+    anio = int(s.loc[s["casos"].notna(), "anio"].max())
+
+    dep = pd.read_excel(libro, sheet_name="Departamentos")
+    deps = pd.DataFrame({"dep": dep["Departamento"].map(normalizar).map(clave_territorio),
+                         "casos": num(dep, "Casos"), "confirmados": num(dep, "Confirmados"),
+                         "probables": num(dep, "Probables"), "defunciones": num(dep, "Total defunciones"),
+                         "def_dengue": num(dep, "Defunciones por dengue"),
+                         "def_investigacion": num(dep, "Defunciones en investigación"),
+                         "poblacion": num(dep, "Población (CDC)")})
+    deps = deps.groupby("dep").sum(min_count=1)
+
+    # Curva semanal de cada departamento (año en curso)
+    partes = []
+    for hoja, col in (("Casos_dep_semana", "casos"), ("Defunciones_dep_semana", "def")):
+        if hoja in hojas:
+            h = pd.read_excel(libro, sheet_name=hoja)
+            partes.append(pd.DataFrame({"amb": h.iloc[:, 0].map(normalizar).map(clave_territorio),
+                                        "se": pd.to_numeric(h.iloc[:, 1], errors="coerce"),
+                                        col: pd.to_numeric(h.iloc[:, 2], errors="coerce")}).dropna(subset=["se"]))
+    if partes:
+        ds = partes[0]
+        for p in partes[1:]:
+            ds = ds.merge(p, on=["amb", "se"], how="outer")
+        ds = ds.groupby(["amb", "se"], as_index=False).sum(min_count=1)
+        ds["se"] = ds["se"].astype(int)
+        ds["anio"] = anio
+        fechas = s[s["anio"] == anio].set_index("se")[["inicio", "fin"]]
+        ds = ds.join(fechas, on="se")
+    else:
+        ds = pd.DataFrame(columns=["amb", "anio", "se", "inicio", "fin", "casos", "def"])
+
+    inc = pd.to_numeric(_dato_diario(res, "100 mil", "nacional"), errors="coerce")
+    descargado = str(_dato_diario(res, "descarg") or "").strip()
+    return {"corte": corte, "anio": anio, "semanal": s, "dep_semanal": ds, "deps": deps,
+            "inc_nacional": None if pd.isna(inc) else float(inc),
+            "descargado": descargado.split(" ")[0] if descargado else corte.strftime("%d/%m/%Y"),
+            "archivo": os.path.basename(ruta)}
+
+
+def dengue_vacio():
+    """Lo mínimo para armar la página solo con la sala diaria (sin el Excel semanal de metaxénicas)."""
+    try:
+        geo_dist = geo_distritos()
+    except Exception:
+        geo_dist = {"type": "FeatureCollection", "features": []}
+    return {"semanal": pd.DataFrame(columns=COLUMNAS_SEMANAL_DENGUE),
+            "territorio": pd.DataFrame(columns=["amb", "anio", "territorio", "casos", "incidencia", "defunciones",
+                                                "letalidad", "clave"]),
+            "distritos": pd.DataFrame(columns=["anio", "ubigeo", "dpto", "distrito", "casos", "incidencia",
+                                               "defunciones", "provincia"]),
+            "edad": pd.DataFrame(columns=["amb", "anio", "indicador", "agrupacion", "grupo", "femenino", "masculino"]),
+            "geo_dist": geo_dist, "deps_mapa": {f["properties"]["NOMBDEP"] for f in geo_dist["features"]},
+            "nacional": "PERU", "ambitos": ["PERU"], "con_semanal": {"PERU"}, "anio": None, "archivo": None}
+
+
+def combinar_dengue(base, d):
+    """Sala diaria + sala semanal de metaxénicas (base; puede ser None). La diaria manda en todo lo que trae: curva
+    del Perú (casos desde 2023 y defunciones del año), totales, población y curva semanal de cada departamento. De la
+    semanal quedan las provincias, los distritos y los años que la diaria no trae."""
+    semanal_previa = base is not None
+    base = base if semanal_previa else dengue_vacio()
+    nac, deps_mapa = base["nacional"], base["deps_mapa"]
+    llave = ["amb", "anio", "se"]
+    nuevo = pd.concat([d["semanal"].drop(columns="nota").assign(amb=nac), d["dep_semanal"]], ignore_index=True)
+    nuevo = nuevo.drop_duplicates(subset=llave, keep="first").set_index(llave)
+    viejo = base["semanal"].set_index(llave)
+    # defunciones semanales de años que la diaria no trae: se quedan las de la sala semanal
+    falta = nuevo["def"].isna() & nuevo.index.isin(viejo.index)
+    if falta.any():
+        nuevo.loc[falta, "def"] = pd.to_numeric(viejo.loc[nuevo.index[falta], "def"], errors="coerce").values
+    resto = viejo[~viejo.index.isin(nuevo.index)]
+    columnas = [c for c in COLUMNAS_SEMANAL_DENGUE if c not in llave]
+    t = pd.concat([resto.reindex(columns=columnas), nuevo.reindex(columns=columnas)]).reset_index()
+    t[["anio", "se"]] = t[["anio", "se"]].astype(int)
+    t = t.sort_values(llave).reset_index(drop=True)
+
+    # Semanas: se_corte = la del corte (puede estar incompleta); se = la última completa (gráficos y alertas);
+    # se_preliminar = la primera que la sala marca como preliminar
+    anio = d["anio"]
+    sd = d["semanal"][d["semanal"]["anio"] == anio]
+    sd = sd[sd["casos"].notna()]
+    se_corte = int(sd["se"].max())
+    completas = sd[sd["fin"] <= d["corte"]]
+    se = int(completas["se"].max()) if not completas.empty else se_corte
+    prel = sd[(sd["se"] <= se) & sd["nota"].map(_minus).str.contains("prelim")]
+    se_prel = int(prel["se"].min()) if not prel.empty else se
+    fila_se = sd[sd["se"] == se].iloc[0]
+
+    # Departamentos: totales, población del CDC, incidencia y mortalidad
+    dp = d["deps"][d["deps"].index.isin(deps_mapa)].copy()
+    dp["incidencia"] = np.where(dp["casos"] == 0, 0.0, dp["casos"] / dp["poblacion"] * 100000)
+    dp["mortalidad"] = np.where(dp["defunciones"] == 0, 0.0, dp["defunciones"] / dp["poblacion"] * 100000)
+    dp["nombre"] = [nombre_visible(x) for x in dp.index]
+    ter = pd.DataFrame({"amb": nac, "anio": anio, "territorio": dp["nombre"].values, "casos": dp["casos"].values,
+                        "incidencia": dp["incidencia"].values, "defunciones": dp["defunciones"].values,
+                        "letalidad": np.where(dp["casos"] > 0, dp["defunciones"] / dp["casos"].where(dp["casos"] > 0)
+                                              * 100, np.nan),
+                        "clave": dp.index})
+
+    # Provincias y distritos: los de la sala semanal, si son del mismo año (con su propia fecha)
+    dis, fin_distritos = base["distritos"], None
+    if semanal_previa and not dis.empty:
+        if base["anio"] == anio and DENGUE_PROVINCIAS_DISTRITOS:
+            fin_distritos = fecha_datos(base)
+        else:   # la sala diaria no publica provincias ni distritos: solo departamentos
+            dis = dengue_vacio()["distritos"]
+    con_semanal = set(base["con_semanal"]) | set(d["dep_semanal"]["amb"]) | {nac}
+    otros = [a for a in base["ambitos"] if a != nac and a not in deps_mapa]
+    deps = sorted((set(base["ambitos"]) & deps_mapa) | set(dp.index))
+    den = dict(base)
+    den.update({
+        "semanal": t, "territorio": ter, "distritos": dis, "deps": dp, "ambitos": [nac] + deps + otros,
+        "con_semanal": con_semanal, "inc_nacional": d["inc_nacional"] or tasa_nacional(dp, "casos"), "pob_cdc": True,
+        "anio": anio, "se": se, "se_corte": se_corte, "se_preliminar": se_prel,
+        "inicio_se": fila_se["inicio"], "fin_se": fila_se["fin"], "fecha_corte": d["corte"],
+        "corte": f"{d['corte']:%d/%m/%Y}", "actualizacion": d["descargado"], "diaria": True,
+        "fin_distritos": fin_distritos, "archivo": d["archivo"],
+        "archivo_semanal": base["archivo"] if semanal_previa else None})
+    return den
+
+
+def fuente_dengue(den):
+    """Texto de la fuente según los Excel que se usaron (sala diaria, semanal o las dos)."""
+    if not den.get("diaria"):
+        return FUENTE_DENGUE
+    return FUENTE_DENGUE_AMBAS if den.get("fin_distritos") is not None else FUENTE_DENGUE_DIARIO
+
+
+def rango_corto(inicio, fin):
+    """'6 al 12 dic' o '29 nov al 5 dic'"""
+    if inicio.month == fin.month:
+        return f"{inicio.day} al {fin.day} {MESES_CORTOS[fin.month - 1]}"
+    return f"{inicio.day} {MESES_CORTOS[inicio.month - 1]} al {fin.day} {MESES_CORTOS[fin.month - 1]}"
+
+
 def tasa_nacional(deps, columna):
     """Incidencia o mortalidad del país, con la población implícita de los departamentos."""
     pob = deps["poblacion"].sum(min_count=1)
@@ -2132,9 +2364,11 @@ def fila_territorio(den, amb):
 
 
 def resumen_dengue(den, amb):
-    """Números de las tarjetas: año en curso hasta la última semana y el año anterior hasta la misma semana.
+    """Números de las tarjetas: año en curso hasta la fecha de corte (con la sala diaria, la semana en curso entra
+    aunque esté incompleta) y el año anterior hasta la misma semana. casos_se: la última semana completa.
     Si la descarga no trae la curva semanal del departamento, sus números salen de «Por_territorio»."""
     anio, se = den["anio"], den["se"]
+    se_hasta = den.get("se_corte", se)
     r = {k: None for k in ("casos", "casos_conf", "casos_prob", "casos_sin", "casos_con", "casos_grave", "def",
                            "casos_ant", "def_ant", "casos_se", "casos_se_previa", "incidencia")}
     if amb not in den["con_semanal"]:
@@ -2154,8 +2388,8 @@ def resumen_dengue(den, amb):
     r["semanal"] = True
     s = den["semanal"]
     s = s[s["amb"] == amb]
-    act = s[(s["anio"] == anio) & (s["se"] <= se)]
-    ant = s[(s["anio"] == anio - 1) & (s["se"] <= se)]
+    act = s[(s["anio"] == anio) & (s["se"] <= se_hasta)]
+    ant = s[(s["anio"] == anio - 1) & (s["se"] <= se_hasta)]
     def suma(d, col):
         return float(d[col].sum()) if d[col].notna().any() else None
     semana = act[act["se"] == se]
@@ -2527,25 +2761,24 @@ def alertas_pronostico(pron):
 
 
 def alertas_dengue(den):
-    """1) Gráfico N.º 1: casos de la última semana completa (la última semana de la descarga es preliminar; el
-    gráfico la muestra aparte). 2) Tarjeta "Defunciones" del año."""
+    """1) Gráfico N.º 1: casos de la última semana completa (en la sala semanal, la última semana es preliminar y se
+    usa la anterior; en la diaria, la última semana completa antes del corte). 2) Tarjeta "Defunciones" del año."""
     if den is None:
         return []
     anio, se, nac = den["anio"], den["se"], den["nacional"]
     hasta = fecha_datos(den)
     aviso = (f"Sin datos desde {hasta:%d/%m}"
-             if ahora_lima() - hasta > pd.Timedelta(days=ALERTA_DIAS_SIN_DATOS["dengue"]) else None)
+             if ahora_lima() - hasta > pd.Timedelta(days=ALERTA_DIAS_SIN_DATOS[
+                 "dengue_diario" if den.get("diaria") else "dengue"]) else None)
     fecha = f"Datos al {hasta:%d/%m}"
     s = den["semanal"]
     s = s[(s["amb"] == nac) & s["casos"].notna()]
     act, ant = s[s["anio"] == anio].set_index("se"), s[s["anio"] == anio - 1].set_index("se")
-    ref = se - 1 if (se - 1) in act.index else se
+    ref = se if den.get("diaria") or (se - 1) not in act.index else se - 1
     v = float(act.at[ref, "casos"])
     inicio = act.at[ref, "inicio"]
     inicio = inicio_se(anio, ref) if pd.isna(inicio) else pd.Timestamp(inicio)
-    fin = inicio + pd.Timedelta(days=6)
-    semana = (f"Del {inicio.day} al {fin.day} {MESES_CORTOS[fin.month - 1]}" if inicio.month == fin.month else
-              f"Del {inicio.day} {MESES_CORTOS[inicio.month - 1]} al {fin.day} {MESES_CORTOS[fin.month - 1]}")
+    semana = "Del " + rango_corto(inicio, inicio + pd.Timedelta(days=6))
     v_ant = float(ant.at[ref, "casos"]) if ref in ant.index else None
     v_previa = float(act.at[ref - 1, "casos"]) if (ref - 1) in act.index else None
     maximo = float(act.loc[act.index <= ref, "casos"].max())
@@ -3799,7 +4032,7 @@ CORRER_ETIQUETAS_DENGUE = {"CALLAO": (-1.1, 0), "TUMBES": (0.95, -0.3), "LAMBAYE
                            "CAJAMARCA": (0.45, 0), "ANCASH": (-0.4, 0), "HUANUCO": (0.35, 0), "MOQUEGUA": (-0.25, 0.2),
                            "TACNA": (0.15, -0.2), "HUANCAVELICA": (-0.2, 0.15), "AYACUCHO": (0.05, -0.35),
                            "APURIMAC": (0.25, 0.1)}
-SEMANAS_RECIENTES_DENGUE = 6                                  # «últimas semanas» (en azul en el gráfico 2)
+SEMANAS_RECIENTES_DENGUE = 8      # «últimas semanas» (tarjeta y azul del gráfico de defunciones), como la infografía
 
 
 def etiqueta_mapa_dengue(nombre):
@@ -3839,9 +4072,10 @@ def semanas_dengue(den, amb, columna):
 
 
 def grafico_casos_semanales_dengue(den, amb):
-    """Gráfico 1: casos por semana de los últimos 4 años (el año en curso en azul; la última semana, preliminar,
-    con línea punteada) y el máximo de cada año marcado en rojo."""
+    """Gráfico 1: casos por semana de los últimos 4 años (el año en curso en azul; las semanas preliminares, con
+    línea punteada) y el máximo de cada año marcado en rojo. La semana en curso (incompleta) no se dibuja."""
     anio, se = den["anio"], den["se"]
+    se_prel = min(den.get("se_preliminar", se), se)
     datos = semanas_dengue(den, amb, "casos")
     anios = [a for a in range(anio - 3, anio + 1) if a in datos]
     if anio not in anios:
@@ -3856,27 +4090,30 @@ def grafico_casos_semanales_dengue(den, amb):
         fig.add_scatter(x=eje(d["se"]), y=d["valor"], mode="lines", name=str(a), line=dict(color=color, width=2.2),
                         customdata=d["texto"], hovertemplate="Semana del %{customdata}: %{y:,.0f} casos<extra></extra>")
     d = datos[anio]
-    firme, ultima = d[d["se"] < se], d[d["se"] == se]
+    firme, prelim = d[d["se"] < se_prel], d[d["se"] >= se_prel]
     fig.add_scatter(x=eje(firme["se"]), y=firme["valor"], mode="lines", name=str(anio),
                     line=dict(color=AZUL_DENGUE, width=4), customdata=firme["texto"],
                     hovertemplate="Semana del %{customdata}: %{y:,.0f} casos<extra></extra>")
-    if not ultima.empty and not firme.empty:
-        tramo = pd.concat([firme.tail(1), ultima])
-        fig.add_scatter(x=eje(tramo["se"]), y=tramo["valor"], mode="lines", showlegend=False, hoverinfo="skip",
+    if not prelim.empty and not firme.empty:
+        tramo = pd.concat([firme.tail(1), prelim])
+        fig.add_scatter(x=eje(tramo["se"]), y=tramo["valor"], mode="lines", name="Preliminar", hoverinfo="skip",
                         line=dict(color=AZUL_DENGUE, width=2.6, dash="dot"))
-        u = ultima.iloc[0]
-        fig.add_scatter(x=eje([se]), y=[u["valor"]], mode="markers", showlegend=False,
+        fig.add_scatter(x=eje(prelim["se"]), y=prelim["valor"], mode="markers", showlegend=False,
                         marker=dict(color=ROJO_DENGUE, size=9, line=dict(color="#fff", width=1.5)),
-                        hovertemplate=f"Semana del {u['texto']} (preliminar): %{{y:,.0f}} casos<extra></extra>")
-        fig.add_annotation(x=eje([se])[0], y=u["valor"], text=f"<b>{numero(u['valor'])} casos<br>preliminares<br>"
+                        customdata=prelim["texto"],
+                        hovertemplate="Semana del %{customdata} (preliminar): %{y:,.0f} casos<extra></extra>")
+        u = prelim.iloc[-1]
+        fig.add_annotation(x=eje([u["se"]])[0], y=u["valor"], text=f"<b>{numero(u['valor'])} casos<br>preliminares<br>"
                            f"al {fecha_corta(u['fin'])}</b>", showarrow=False, xanchor="left", xshift=10,
                            font=dict(size=10.5, color=AZUL_DENGUE), align="left")
     tope = max(float(datos[a]["valor"].max()) for a in anios)
-    picos = []   # máximo de cada año (en el año en curso, sin la semana preliminar)
+    picos = []   # máximo de cada año (si en el año en curso es la última semana, ya lleva su etiqueta)
     for a in anios:
-        d = datos[a] if a != anio else firme
+        d = datos[a]
         if not d.empty:
             m = d.loc[d["valor"].idxmax()]
+            if a == anio and not prelim.empty and not firme.empty and m["se"] == prelim["se"].iloc[-1]:
+                continue
             picos.append((eje([m["se"]])[0], float(m["valor"]), m["inicio"]))
     puestos = []
     for x, y, inicio in sorted(picos, key=lambda p: -p[1]):
@@ -3907,7 +4144,7 @@ def grafico_defunciones_semanales_dengue(den, amb):
     inicios, _ = calendario_dengue(anio)
     eje = lambda semanas: [inicios[min(w, 53) - 1] for w in semanas]
     d = datos[anio]
-    reciente = d["se"] > se - SEMANAS_RECIENTES_DENGUE
+    reciente = d["se"] > den.get("se_corte", se) - SEMANAS_RECIENTES_DENGUE
     fig = go.Figure()
     fig.add_bar(x=eje(d["se"]), y=d["valor"], name=str(anio), customdata=d["texto"],
                 marker=dict(color=[AZUL_DENGUE if r else "#BFBFBF" for r in reciente]),
@@ -5211,7 +5448,9 @@ def fecha_larga(fecha):
 
 
 def fecha_datos(den):
-    """Último día con datos (fin de la última semana); si no viene, la fecha de corte."""
+    """Fecha de corte de la sala diaria; con solo la semanal, el último día con datos (fin de la última semana)."""
+    if den.get("fecha_corte") is not None:
+        return den["fecha_corte"]
     return den["fin_se"] if not pd.isna(den["fin_se"]) else inicio_se(den["anio"], den["se"]) + pd.Timedelta(days=6)
 
 
@@ -5236,7 +5475,8 @@ def barra_lateral_dengue(den, indicador=None):
             html.Div(className="paso-bloque paso-2", children=[
                 html.Label([html.Span("2", className="paso-num"), "Nivel de desagregación"],
                            className="control-etiqueta"),
-                pildoras("dengue-nivel", NIVELES_MAPA_DENGUE, "division")]),
+                pildoras("dengue-nivel", {k: v for k, v in NIVELES_MAPA_DENGUE.items()
+                                          if k == "division" or not den["distritos"].empty}, "division")]),
             html.Div(className="paso-bloque paso-3", children=[
                 html.Label([html.Span("3", className="paso-num"), "Ámbito geográfico"], className="control-etiqueta"),
                 dcc.Dropdown(id="dengue-dpto", value=den["nacional"], clearable=False,
@@ -5250,7 +5490,10 @@ def barra_lateral_dengue(den, indicador=None):
         html.P("La selección de un departamento muestra sus provincias; la de una provincia, sus distritos; y la de un "
                "distrito, únicamente ese distrito. La selección también puede realizarse desde el mapa.",
                className="lateral-ayuda"),
-        cuadro_fuente(FUENTE_DENGUE, f"Al {hasta:%d/%m/%Y}", "dengue", actualizado=den["actualizacion"]),
+        cuadro_fuente(FUENTE_DENGUE_DIARIO if den.get("diaria") else FUENTE_DENGUE, f"Al {hasta:%d/%m/%Y}", "dengue",
+                      actualizado=den["actualizacion"],
+                      nota=(f"Provincias y distritos: Sala situacional de enfermedades metaxénicas (semanal), datos al "
+                            f"{den['fin_distritos']:%d/%m/%Y}." if den.get("fin_distritos") is not None else None)),
     ])
 
 
@@ -5277,7 +5520,7 @@ def tarjeta_dengue(clave):
 def crear_layout_dengue(den, indicador=None):
     """banda · 4 tarjetas · [N.º 1 evolución] · [N.º 2 mapa | N.º 3 ranking]
     indicador: vista inicial ("casos" o "defunciones"; llega en el enlace, por ejemplo desde una alerta)."""
-    f = FUENTE_DENGUE
+    f = fuente_dengue(den)
     filas = [
         html.Div(className="fila", children=[
             panel("dengue-graf-1", "", "dengue-1", alto=440, numero_grafico=1, fuente=f, nota_variable=True,
@@ -6783,6 +7026,10 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
     ambitos = set(den["ambitos"])
     deps, dis = den["deps"], den["distritos"]
     hasta = fecha_datos(den)
+    # Provincias y distritos: con la sala diaria vienen del Excel semanal, con su propia fecha
+    aparte = den.get("fin_distritos") is not None
+    hasta_dis = den["fin_distritos"] if aparte else hasta
+    hay_distritos = not dis.empty
     inc_pais = den["inc_nacional"] if den.get("inc_nacional") is not None else tasa_nacional(deps, "casos")
     mort_pais = tasa_nacional(deps, "defunciones")
     geo_props = {f["properties"]["IDDIST"]: f["properties"] for f in den["geo_dist"]["features"]}
@@ -6869,17 +7116,41 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
         else:
             opciones_nivel = [pildora("division", "Departamentos" if nac else "Provincias", "mapa"),
                               pildora("distritos", "Distritos", "cuadricula")]
+        if not hay_distritos:   # solo la sala diaria: sin provincias ni distritos
+            return (dep, None, [], True, None, [], True, "division",
+                    [pildora("division", "Departamentos", "mapa")])
         return dep, prov, opciones_prov, nac, dist, opciones_dist, nac, nivel, opciones_nivel
 
     # ---- Barra lateral, banda y tarjetas -------------------------------------------------------------------
     tarjetas = list(TARJETAS_DENGUE)
 
-    def frase(inicio, casos, defunciones):
-        """'En el Perú, al 21 de noviembre de 2026, se han diagnosticado 125.811 casos de dengue y se han
-        registrado 171 defunciones.'"""
+    def frase(inicio, casos, defunciones, dep=None, nota=None):
+        """'En el Perú, al 18 de diciembre de 2026, se notificaron 180 666 casos de dengue y 321 defunciones (251 por
+        dengue y 70 en investigación).' El detalle de las defunciones sale de la sala diaria (Perú o departamento)."""
         casos, defunciones = int(casos or 0), int(defunciones or 0)
-        return [f"{inicio} notificaron ", html.Strong(f"{numero(casos)} caso{'s' if casos != 1 else ''} de dengue"),
-                " y ", html.Strong(f"{numero(defunciones)} defunci{'ones' if defunciones != 1 else 'ón'}"), "."]
+        detalle = ""
+        if dep is not None and defunciones and "def_investigacion" in deps.columns:
+            filas = deps if dep == NACIONAL else (deps.loc[[dep]] if dep in deps.index else deps.iloc[0:0])
+            confirmadas, investigacion = filas["def_dengue"].sum(), filas["def_investigacion"].sum()
+            if not filas.empty and confirmadas + investigacion == defunciones and investigacion > 0:
+                detalle = f" ({numero(confirmadas)} por dengue y {numero(investigacion)} en investigación)"
+        salida = [f"{inicio} notificaron ", html.Strong(f"{numero(casos)} caso{'s' if casos != 1 else ''} de dengue"),
+                  " y ", html.Strong(f"{numero(defunciones)} defunci{'ones' if defunciones != 1 else 'ón'}"),
+                  detalle + "."]
+        if nota:   # provincia o distrito: su fecha es la del reporte semanal
+            salida += [html.Br(), html.Span(nota, style={"opacity": 0.8, "fontSize": "0.9em"})]
+        return salida
+
+    def dep_semanal(d):
+        """Casos e incidencia del departamento con la misma fecha que sus distritos (suma de sus distritos y
+        población del CDC). Sin sala diaria, los del departamento."""
+        if not aparte:
+            return ((float(deps.at[d, "casos"]), deps.at[d, "incidencia"]) if d in deps.index else (None, np.nan))
+        casos = float(dis.loc[dis["dpto"] == d, "casos"].sum())
+        pob = deps.at[d, "poblacion"] if d in deps.index else np.nan
+        return casos, (casos / pob * 100000 if pob and not pd.isna(pob) else np.nan)
+    aviso_dis = ("La sala diaria del CDC-MINSA no publica cifras por provincia ni por distrito: estas son del último "
+                 "reporte semanal." if aparte else None)
 
     @app.callback([Output("dengue-lateral-lugar", "children"), Output("dengue-titulo", "children"),
                    Output("dengue-sub", "children")]
@@ -6902,26 +7173,28 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
         if dist in distritos:                                   # ---- un distrito
             r = dis[dis["ubigeo"] == dist].iloc[0]
             casos, defs, inc = float(r["casos"] or 0), float(r["defunciones"] or 0), r["incidencia"]
-            casos_dep = float(deps.at[d, "casos"]) if d in deps.index else None
+            casos_dep, inc_dep = dep_semanal(d)
             puesto = ranking.index(dist) + 1 if dist in ranking else None
-            sub = frase(f"En el distrito de {r['distrito']} (provincia de {distritos[dist][1]}), al {fecha_larga(hasta)}, se",
-                        casos, defs)
+            al = f"Al {fecha_larga(hasta_dis)}"
+            sub = frase(f"En el distrito de {r['distrito']} (provincia de {distritos[dist][1]}), al "
+                        f"{fecha_larga(hasta_dis)}, se", casos, defs, nota=aviso_dis)
             valores = [f"Casos de dengue {anio}", [html.Span(numero(casos))],
                        f"{al} · puesto {numero(puesto)} de {numero(len(ranking))} distritos" if puesto else al,
                        f"Defunciones {anio}", [html.Span(numero(defs))],
                        por_100(defs, casos) if casos else "Sin casos",
                        f"Casos por {POB_DENGUE}", [html.Span("—" if pd.isna(inc) else numero(inc))],
-                       f"{nombre_visible(d)}: {numero(deps.at[d, 'incidencia'])}" if d in deps.index else "",
+                       f"{nombre_visible(d)}: {numero(inc_dep)}" if not pd.isna(inc_dep) else "",
                        f"Participación en {nombre_visible(d)}", [html.Span(pct(casos, casos_dep) if casos_dep else "—")],
                        "del total de casos del departamento"]
         elif prov in provincias:                                # ---- una provincia
             z = zona(dep, prov)
             casos, defs = float(z["casos"].sum()), float(z["defunciones"].sum())
             con = z[z["casos"] > 0]
-            casos_dep = float(deps.at[d, "casos"]) if d in deps.index else None
+            casos_dep = dep_semanal(d)[0]
             top = con.sort_values("casos", ascending=False).head(1)
-            sub = frase(f"En la provincia de {provincias[prov][0]} ({nombre_visible(d)}), al {fecha_larga(hasta)}, se",
-                        casos, defs)
+            al = f"Al {fecha_larga(hasta_dis)}"
+            sub = frase(f"En la provincia de {provincias[prov][0]} ({nombre_visible(d)}), al {fecha_larga(hasta_dis)}, se",
+                        casos, defs, nota=aviso_dis)
             valores = [f"Casos de dengue {anio}", [html.Span(numero(casos))], f"{al} · {pct(casos, casos_dep)} del departamento",
                        f"Defunciones {anio}", [html.Span(numero(defs))],
                        por_100(defs, casos) if casos else "Sin casos",
@@ -6937,7 +7210,7 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
             defs = float(fila["defunciones"]) if fila is not None else (res["def"] or 0)
             inc = fila["incidencia"] if fila is not None else None
             mort = fila["mortalidad"] if fila is not None else None
-            sub = frase(f"En {lugar}, al {fecha_larga(hasta)}, se", casos, defs)
+            sub = frase(f"En {lugar}, al {fecha_larga(hasta)}, se", casos, defs, dep=d if fila is not None else None)
             valores = [f"Casos de dengue {anio}", [html.Span(numero(casos))], f"{al} · {pct(casos, casos_pais)} del país",
                        f"Defunciones {anio}", [html.Span(numero(defs))],
                        f"{pct(defs, def_pais)} del país" + (f" · {por_100(defs, casos)}" if casos else ""),
@@ -6947,12 +7220,12 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
                        [html.Span("—" if mort is None or pd.isna(mort) else numero(mort, 1))],
                        f"Perú: {numero(mort_pais, 1)}" if mort_pais is not None else ""]
         else:                                                   # ---- todo el Perú
-            se = den["se"]
+            se = den.get("se_corte", den["se"])   # con la sala diaria, hasta el corte (semana en curso incluida)
             s = den["semanal"]
             s = s[(s["amb"] == nacional) & (s["anio"] == anio) & (s["se"] <= se) & (s["se"] > se - SEMANAS_RECIENTES_DENGUE)]
             c6, d6 = float(s["casos"].sum()), (float(s["def"].sum()) if s["def"].notna().any() else None)
             inicio_6 = inicio_se(anio, se - SEMANAS_RECIENTES_DENGUE + 1)
-            sub = frase(f"En el Perú, al {fecha_larga(hasta)}, se", casos_pais, def_pais)
+            sub = frase(f"En el Perú, al {fecha_larga(hasta)}, se", casos_pais, def_pais, dep=NACIONAL)
             mayor = deps.loc[deps["incidencia"].idxmax()] if deps["incidencia"].notna().any() else None
             valores = [
                 f"Casos de dengue {anio}", [html.Span(numero(casos_pais))],
@@ -6965,7 +7238,8 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
                 + (f" · {numero(c6 / casos_pais * 100, 0)} % del año" if casos_pais else ""),
                 f"Casos por {POB_DENGUE}", [html.Span(numero(inc_pais) if inc_pais is not None else "—")],
                 (f"Valor más alto: {mayor['nombre']} ({numero(mayor['incidencia'])})" if mayor is not None else "")]
-        return [lugar, f"{lugar}: dengue al {fecha_larga(hasta)}", sub] + valores
+        hasta_lugar = hasta_dis if (dist in distritos or prov in provincias) else hasta
+        return [lugar, f"{lugar}: dengue al {fecha_larga(hasta_lugar)}", sub] + valores
 
     # ---- Gráfico 1: evolución semanal ------------------------------------------------------------------------
     @app.callback(Output("dengue-graf-1", "figure"), Output("dengue-graf-1-titulo", "children"),
@@ -6986,15 +7260,29 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
                 return f"({texto})"
             return [f"({texto}) ", html.Span(f"Serie disponible solo a nivel {nivel_serie}", className="unidad-aviso")]
         nota = lambda texto: [html.Strong("Nota: "), texto, html.Br()]
+        se, se_corte = den["se"], den.get("se_corte", den["se"])
+        se_prel = min(den.get("se_preliminar", se), se)
+        en_curso = ""   # con la sala diaria: la semana del corte aún no termina
+        if se_corte > se:
+            en_curso = (f" La semana en curso (del {rango_corto(inicio_se(anio, se_corte), hasta)}) aún está "
+                        "incompleta: no se grafica, pero sí se suma en los totales.")
+        def periodo(columna, desde):
+            anios = sorted(a for a in semanas_dengue(den, serie, columna) if desde <= a <= anio)
+            return f"{anios[0]}–{anio}" if anios and anios[0] < anio else str(anio)
         if indicador == "defunciones":
+            per = periodo("def", anio - 1)
+            linea = f"; línea discontinua: {anio - 1}" if "–" in per else ""
+            inicio_rec = inicio_se(anio, se_corte - SEMANAS_RECIENTES_DENGUE + 1)
             return (grafico_defunciones_semanales_dengue(den, serie),
-                    f"Defunciones semanales por dengue, {anio - 1}–{anio}: {lugar}", subtitulo("Número de defunciones"),
-                    nota(f"barras: {anio}; línea discontinua: {anio - 1}. En azul, las últimas {SEMANAS_RECIENTES_DENGUE} "
-                         "semanas epidemiológicas."))
-        return (grafico_casos_semanales_dengue(den, serie), f"Casos semanales de dengue, {anio - 3}–{anio}: {lugar}",
-                subtitulo("Número de casos"),
+                    f"Defunciones semanales por dengue, {per}: {lugar}", subtitulo("Número de defunciones"),
+                    nota(f"barras: {anio}{linea}. En azul, las últimas {SEMANAS_RECIENTES_DENGUE} semanas epidemiológicas "
+                         f"(desde el {inicio_rec.day} {MESES_CORTOS[inicio_rec.month - 1]})." + en_curso))
+        prel = ("La última semana es preliminar" if se_prel >= se
+                else f"Las últimas {se - se_prel + 1} semanas son preliminares")
+        return (grafico_casos_semanales_dengue(den, serie),
+                f"Casos semanales de dengue, {periodo('casos', anio - 3)}: {lugar}", subtitulo("Número de casos"),
                 nota(f"cada serie anual se presenta por semana epidemiológica sobre el calendario de {anio}; en rojo, la "
-                     "semana con el mayor número de casos de cada año. La última semana es preliminar (línea punteada)."))
+                     f"semana con el mayor número de casos de cada año. {prel} (línea punteada)." + en_curso))
 
     # Al elegir un departamento, una provincia o un distrito, la página baja al mapa (Gráfico N.º 2), que es donde se
     # ve la selección, y lo resalta un momento. Si el mapa ya está a la vista, no se mueve.
@@ -7034,7 +7322,11 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
                     "Epidemiología, Prevención y Control de Enfermedades del Ministerio de Salud.")
         if dist:
             prov = dist[:4]
-        if d == NACIONAL and not prov and nivel != "distritos":           # ---- Perú por departamentos
+        al_dis = f"; al {hasta_dis:%d/%m/%Y}" if aparte else ""   # provincias y distritos: fecha de la sala semanal
+        if not hay_distritos:   # solo la sala diaria: siempre el mapa por departamentos
+            prov = dist = None
+            nivel = "division"
+        if (d == NACIONAL or not hay_distritos) and not prov and nivel != "distritos":   # ---- por departamentos
             if defunciones:
                 mapa = grafico_mapa_departamentos_dengue(den, "mortalidad", 1, "Sin defunciones",
                                                          f"defunciones por {POB_DENGUE}", geo_dptos, d)
@@ -7053,12 +7345,14 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
         elif d != NACIONAL and not prov and nivel != "distritos":         # ---- un departamento por provincias
             nombre = nombre_visible(d)
             mapa = grafico_mapa_provincias_dengue(den, indicador, d, geo_dptos)
-            t2, u2 = f"{numero_de} por provincia, {anio}: {nombre}", f"(Número de {unidad})"
+            t2, u2 = f"{numero_de} por provincia, {anio}: {nombre}", f"(Número de {unidad}{al_dis})"
             n2 = (f"número de {unidad} por provincia (suma de sus distritos). No se presentan las cifras por cada 100 000 "
-                  "habitantes porque el Ministerio de Salud no publica la población por provincia.")
+                  "habitantes porque el Ministerio de Salud no publica la población por provincia."
+                  + (f" Las cifras por provincia salen del reporte semanal del CDC-MINSA (al {fecha_larga(hasta_dis)}); "
+                     f"el total del departamento, de la sala diaria (al {fecha_larga(hasta)})." if aparte else ""))
             tabla, _ = provincias_dengue(den, d)
             barras = grafico_barras_dengue(tabla, col, unidad, None)
-            t3, u3 = f"{numero_de} por provincia, {anio}: {nombre}", f"(Número de {unidad})"
+            t3, u3 = f"{numero_de} por provincia, {anio}: {nombre}", f"(Número de {unidad}{al_dis})"
         else:                                                              # ---- distritos
             if dist in distritos:
                 area = f"distrito de {distritos[dist][0]}"
@@ -7068,11 +7362,11 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
                 area = "Perú" if d == NACIONAL else nombre_visible(d)
             mapa = grafico_mapa_distritos_dengue(den, indicador, d, prov, dist, geo_dptos)
             if defunciones:
-                t2, u2, n2 = (f"Número de defunciones por dengue por distrito, {anio}: {area}", "(Número de defunciones)",
-                              "número de defunciones por dengue en cada distrito.")
+                t2, u2, n2 = (f"Número de defunciones por dengue por distrito, {anio}: {area}",
+                              f"(Número de defunciones{al_dis})", "número de defunciones por dengue en cada distrito.")
             else:
                 t2, u2 = (f"Casos de dengue por {POB_DENGUE} por distrito, {anio}: {area}",
-                          f"(Casos por {POB_DENGUE})")
+                          f"(Casos por {POB_DENGUE}{al_dis})")
                 n2 = (f"{nota_inc} La escala es la misma del mapa por departamentos (hasta "
                       f"{numero(deps['incidencia'].max())}); los distritos que la superan se representan con el tono "
                       "más oscuro.")
@@ -7087,7 +7381,10 @@ def registrar_callbacks_dengue(app, den, geo_dptos):
             barras = grafico_barras_dengue(tabla, col, unidad, dist, tope=25 if prov else 20)
             donde = f"provincia de {provincias[prov][0]}" if prov in provincias else area
             t3 = f"Distritos con más {unidad} de dengue, {anio}: {donde}"
-            u3 = f"(Número de {unidad}" + ("" if prov else "; los 20 primeros") + ")"
+            u3 = f"(Número de {unidad}" + ("" if prov else "; los 20 primeros") + al_dis + ")"
+            if aparte:
+                n2 += (f" Las cifras por distrito salen del reporte semanal del CDC-MINSA (al {fecha_larga(hasta_dis)}); "
+                       "la sala diaria solo publica totales por departamento.")
         nota = [html.Strong("Nota: "), n2, html.Br()]
         # se guarda ya convertido a JSON: la segunda vez que se pide, sale al instante
         return json.loads(mapa.to_json()), t2, u2, nota, json.loads(barras.to_json()), t3, u3
@@ -7267,7 +7564,7 @@ INFORM = cargar_inform()
 LATAM = cargar_latam()
 COSTOS = cargar_costos()
 PRONOSTICO = iniciar_pronostico()   # web del SENAMHI (o el Excel, si la web no responde)
-DENGUE = cargar_dengue()            # Excel del scraper del CDC-MINSA (CDC_Dengue_*.xlsx)
+DENGUE = cargar_dengue()            # Excel del CDC-MINSA: sala diaria (dengue_diario_actual.xlsx) + semanal (CDC_Dengue_*.xlsx)
 SINPAD = iniciar_sinpad()           # sinpad_emergencias.csv (y cada 30 minutos revisa si en GitHub hay uno nuevo)
 
 try:   # comprimir (gzip) lo que se envía al navegador: los mapas pesan ~6 veces menos (requirements: flask-compress)
@@ -7298,7 +7595,8 @@ def estado_dengue():
     import traceback
     from flask import jsonify
     if DENGUE is None:
-        return jsonify({"dengue": "no se cargó: falta el Excel CDC_Dengue_*.xlsx junto a app.py o no se pudo leer"})
+        return jsonify({"dengue": "no se cargó: faltan dengue_diario_actual.xlsx y CDC_Dengue_*.xlsx junto a app.py "
+                                  "o no se pudieron leer (mira los logs de Render)"})
     p = PRUEBAS_DENGUE
     nac = p.get("nacional")
     pruebas = {
@@ -7312,6 +7610,11 @@ def estado_dengue():
         "mapa por distritos (Perú)": lambda: p["mapa"].__wrapped__("casos", "distritos", nac, None, None),
     }
     resultado = {"archivo": DENGUE["archivo"], "datos_al": f"{fecha_datos(DENGUE):%d/%m/%Y}",
+                 "sala_diaria": bool(DENGUE.get("diaria")),
+                 "archivo_semanal (provincias y distritos)": DENGUE.get("archivo_semanal", DENGUE["archivo"]),
+                 "provincias_y_distritos_al": (f"{DENGUE['fin_distritos']:%d/%m/%Y}" if DENGUE.get("fin_distritos")
+                                               is not None else None),
+                 "ultima_semana_completa": DENGUE["se"], "semana_del_corte": DENGUE.get("se_corte", DENGUE["se"]),
                  "distritos_en_mapa": len(DENGUE["geo_dist"]["features"]), "compresion": COMPRIMIR}
     for nombre, prueba in pruebas.items():
         try:
