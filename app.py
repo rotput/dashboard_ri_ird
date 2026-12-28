@@ -456,15 +456,34 @@ ALIAS_LOCALIDADES = {
 
 # ---- 1.9 Dengue (salas situacionales del CDC-MINSA) -----------------------------------------------------
 # El tablero lee el Excel que tu PC sube a GitHub cada día (junto a app.py):
-#   · dengue_diario_actual.xlsx (sala situacional de dengue, DIARIA): totales del Perú y de cada departamento,
-#     curva semanal nacional (2023 en adelante) y curva semanal de cada departamento del año.
+#   · dengue_diario_actual.xlsx (sala situacional de dengue, DIARIA): totales del Perú, de cada departamento y de
+#     cada distrito (con su provincia), curva semanal del Perú y de cada departamento (2023 en adelante).
 #   · CDC_Dengue_actual.xlsx (sala de metaxénicas, SEMANAL; ya no se actualiza desde el 27/12/2026): solo se usa
-#     para los años que la sala diaria no trae (casos 2021-2022 y defunciones 2023-2025, para comparar con el año
-#     anterior). No lo borres de GitHub. Sus provincias y distritos ya no se muestran (DENGUE_PROVINCIAS_DISTRITOS).
+#     para lo que la sala diaria no trae (casos 2021-2022 y defunciones 2023-2025, para comparar con el año
+#     anterior) y, si la sala diaria dejara de actualizarse, de respaldo. No lo borres de GitHub.
 # Si falta uno, el tablero funciona con el otro. Si hay varios de un mismo tipo, usa el de corte más reciente.
 PATRON_DENGUE = "cdc_dengue"
 PATRONES_DENGUE_DIARIO = ("dengue_diario", "dengue_cdc_corte")
-DENGUE_PROVINCIAS_DISTRITOS = False   # True = mapas por provincia y distrito con el Excel semanal (si se vuelve a usar)
+DENGUE_PROVINCIAS_DISTRITOS = False   # True = provincias y distritos del Excel semanal si la sala diaria no los trae
+# Distritos creados después del mapa (INEI) o con otro nombre en él: nombre del CDC -> ubigeo del CDC.
+# Los que no tienen forma en el mapa no se dibujan, pero sí cuentan en su provincia, su departamento y el ranking.
+UBIGEO_DISTRITOS_CDC = {
+    "APURIMAC|CHINCHEROS|AHUAYRO": "030612", "APURIMAC|GRAU|MARISCAL GAMARRA": "030703",
+    "AYACUCHO|HUANTA|CANAYRE": "050409", "AYACUCHO|LA MAR|ANCHIHUAY": "050510", "CALLAO|CALLAO|MI PERU": "070107",
+    "CUSCO|LA CONVENCION|VILLA VIRGEN": "080912", "CUSCO|LA CONVENCION|VILLA KINTIARINA": "080913",
+    "CUSCO|LA CONVENCION|MEGANTONI": "080914", "CUSCO|LA CONVENCION|KUMPIRUSHIATO": "080915",
+    "CUSCO|LA CONVENCION|UNION ASHANINKA": "080918", "HUANUCO|HUANUCO|SAN PABLO DE PILLAO": "100113",
+    "HUANUCO|LEONCIO PRADO|PUCAYACU": "100607", "HUANUCO|LEONCIO PRADO|CASTILLO GRANDE": "100608",
+    "HUANUCO|LEONCIO PRADO|PUEBLO NUEVO": "100609", "HUANUCO|LEONCIO PRADO|SANTO DOMINGO DE ANDA": "100610",
+    "HUANUCO|MARANON|LA MORADA": "100704", "HUANUCO|MARANON|SANTA ROSA DE ALTO YANAJANCA": "100705",
+    "JUNIN|HUANCAYO|SAN PEDRO DE SANO": "120132", "JUNIN|SATIPO|VIZCATAN DEL ENE": "120609",
+    "LA LIBERTAD|TRUJILLO|ALTO TRUJILLO": "130112", "LA LIBERTAD|GRAN CHIMU|MARMOT": "131103",
+    "LIMA|LIMA|PUEBLO LIBRE": "150121", "LORETO|MARISCAL RAMON CASTILLA|SANTA ROSA DE LORETO": "160405",
+    "LORETO|PUTUMAYO|PUTUMAYO": "160801", "PASCO|OXAPAMPA|CONSTITUCION": "190308",
+    "PIURA|PIURA|LA UNION": "200110", "PIURA|PIURA|VEINTISEIS DE OCTUBRE": "200115",
+    "SAN MARTIN|TOCACHE|SANTA LUCIA": "221006", "UCAYALI|PADRE ABAD|NESHUYA": "250304",
+    "UCAYALI|PADRE ABAD|ALEXANDER VON HUMBOLDT": "250305", "UCAYALI|PADRE ABAD|HUIPOCA": "250306",
+    "UCAYALI|PADRE ABAD|BOQUERON": "250307"}
 DIAS_DIARIA_VIGENTE = 10   # si la sala diaria lleva más días sin corte nuevo y el Excel semanal es más reciente (p. ej.
                            # el CDC volvió a la sala semanal), el tablero usa solo el semanal, con provincias y distritos
 CDC_MINSA = "Centro Nacional de Epidemiología, Prevención y Control de Enfermedades del Ministerio de Salud"
@@ -2177,7 +2196,8 @@ def leer_dengue_diario(ruta):
                          "poblacion": num(dep, "Población (CDC)")})
     deps = deps.groupby("dep").sum(min_count=1)
 
-    # Curva semanal de cada departamento (año en curso)
+    # Curva semanal de cada departamento: de «Tendencia_departamentos» (2023 en adelante) si está; si no, de la
+    # matriz del año en curso. Las defunciones por semana, de la matriz (año en curso).
     partes = []
     for hoja, col in (("Casos_dep_semana", "casos"), ("Defunciones_dep_semana", "def")):
         if hoja in hojas:
@@ -2196,13 +2216,70 @@ def leer_dengue_diario(ruta):
         ds = ds.join(fechas, on="se")
     else:
         ds = pd.DataFrame(columns=["amb", "anio", "se", "inicio", "fin", "casos", "def"])
+    if "Tendencia_departamentos" in hojas:
+        td = pd.read_excel(libro, sheet_name="Tendencia_departamentos")
+        td = pd.DataFrame({"amb": td["Departamento"].map(normalizar).map(clave_territorio),
+                           "anio": num(td, "Año"), "se": num(td, "Semana"),
+                           "inicio": pd.to_datetime(td["Inicio"], errors="coerce"),
+                           "fin": pd.to_datetime(td["Fin"], errors="coerce"), "casos": num(td, "Casos"),
+                           "casos_conf": num(td, "Confirmados"), "casos_prob": num(td, "Probables")}).dropna(subset=["anio", "se"])
+        td[["anio", "se"]] = td[["anio", "se"]].astype(int)
+        defs = ds[["amb", "anio", "se", "def"]] if "def" in ds.columns else None
+        ds = td if defs is None else td.merge(defs, on=["amb", "anio", "se"], how="left")
+
+    dis = distritos_desde_diaria(pd.read_excel(libro, sheet_name="Distritos"), anio) if "Distritos" in hojas else None
 
     inc = pd.to_numeric(_dato_diario(res, "100 mil", "nacional"), errors="coerce")
     descargado = str(_dato_diario(res, "descarg") or "").strip()
-    return {"corte": corte, "anio": anio, "semanal": s, "dep_semanal": ds, "deps": deps,
+    return {"corte": corte, "anio": anio, "semanal": s, "dep_semanal": ds, "deps": deps, "distritos": dis,
             "inc_nacional": None if pd.isna(inc) else float(inc),
             "descargado": descargado.split(" ")[0] if descargado else corte.strftime("%d/%m/%Y"),
             "archivo": os.path.basename(ruta)}
+
+
+def _clave_lugar(*partes):
+    return "|".join(re.sub(r"[^A-Z0-9]+", " ", normalizar(str(p).replace("Ð", "Ñ"))).strip() for p in partes)
+
+
+def distritos_desde_diaria(tabla, anio):
+    """Hoja «Distritos» de la sala diaria (departamento, provincia y distrito por nombre) -> tabla de distritos del
+    tablero, con el ubigeo del mapa. Los distritos nuevos o renombrados salen de UBIGEO_DISTRITOS_CDC; si alguno no
+    se encuentra, se le pone el código de su provincia (cuenta en la provincia, pero no se dibuja)."""
+    if tabla is None or tabla.empty:
+        return None
+    geo = geo_distritos()["features"]
+    por_nombre, por_dist, por_prov = {}, {}, {}
+    for f in geo:
+        p = f["properties"]
+        prov = "PIURA" if normalizar(p["NOMBPROV"]) == "PUIRA" else p["NOMBPROV"]
+        dist = "PUEBLO LIBRE" if normalizar(p["NOMBDIST"]) == "MAGDALENA VIEJA" else p["NOMBDIST"]
+        por_nombre[_clave_lugar(p["NOMBDEP"], prov, dist)] = p["IDDIST"]
+        por_dist.setdefault(_clave_lugar(p["NOMBDEP"], dist), []).append(p["IDDIST"])
+        por_prov[_clave_lugar(p["NOMBDEP"], prov)] = p["IDDIST"][:4]
+    num = lambda c: pd.to_numeric(tabla[c], errors="coerce") if c in tabla.columns else pd.Series(np.nan, index=tabla.index)
+    ubigeos, sueltos, libres = [], [], {}
+    for dep, prov, dist in zip(tabla["Departamento"], tabla["Provincia"], tabla["Distrito"]):
+        k = _clave_lugar(dep, prov, dist)
+        u = UBIGEO_DISTRITOS_CDC.get(k) or por_nombre.get(k)
+        if not u and len(por_dist.get(_clave_lugar(dep, dist), [])) == 1:
+            u = por_dist[_clave_lugar(dep, dist)][0]
+        if not u:   # código de su provincia + 99, 98, ... (no existe en el mapa: no se dibuja)
+            prefijo = por_prov.get(_clave_lugar(dep, prov), "9999")
+            libres[prefijo] = libres.get(prefijo, 100) - 1
+            u = f"{prefijo}{libres[prefijo]:02d}"
+            sueltos.append(k)
+        ubigeos.append(str(u).zfill(6))
+    if sueltos:
+        print(f"Dengue diario: {len(sueltos)} distritos sin ubigeo en el mapa: {', '.join(sueltos[:10])}", flush=True)
+    dis = pd.DataFrame({
+        "anio": anio, "ubigeo": ubigeos, "dpto": tabla["Departamento"].map(normalizar).map(clave_territorio),
+        "distrito": tabla["Distrito"].astype(str).str.replace("Ð", "Ñ").map(_titulo),
+        "provincia": tabla["Provincia"].astype(str).str.replace("Ð", "Ñ").map(_titulo),
+        "casos": num("Casos"), "incidencia": num("Casos x 100 mil hab."), "defunciones": num("Defunciones"),
+        "sin_alarma": num("Sin signos de alarma"), "con_alarma": num("Con signos de alarma"), "grave": num("Grave")})
+    return dis.groupby(["ubigeo"], as_index=False).agg({
+        "anio": "first", "dpto": "first", "distrito": "first", "provincia": "first", "casos": "sum",
+        "incidencia": "first", "defunciones": "sum", "sin_alarma": "sum", "con_alarma": "sum", "grave": "sum"})
 
 
 def dengue_vacio():
@@ -2267,7 +2344,9 @@ def combinar_dengue(base, d):
 
     # Provincias y distritos: los de la sala semanal, si son del mismo año (con su propia fecha)
     dis, fin_distritos = base["distritos"], None
-    if semanal_previa and not dis.empty:
+    if d.get("distritos") is not None and not d["distritos"].empty:   # la sala diaria ya trae los distritos
+        dis = d["distritos"]
+    elif semanal_previa and not dis.empty:
         if base["anio"] == anio and DENGUE_PROVINCIAS_DISTRITOS:
             fin_distritos = fecha_datos(base)
         else:   # la sala diaria no publica provincias ni distritos: solo departamentos
